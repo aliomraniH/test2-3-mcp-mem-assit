@@ -125,7 +125,20 @@ def _sort_key(event):
 
 
 def _apply(state, event):
-    """Fold one event into the projection state for its entity."""
+    """Fold one event into the projection state for its entity.
+
+    A projected delete is a sticky tombstone: an upsert encountered while the
+    state is a tombstone applies only when both the upsert and the tombstone
+    carry a non-null source_version and the upsert's is strictly greater.
+    A blocked upsert changes nothing, not even the ordering markers. Deletes
+    and non-tombstone updates follow normal (occurred_at, event_id) ordering,
+    which the sorted fold provides positionally.
+    """
+    if state is not None and state["deleted"] and event["event_type"] == "upsert":
+        new_version = event["source_version"]
+        tombstone_version = state["source_version"]
+        if new_version is None or tombstone_version is None or new_version <= tombstone_version:
+            return state
     if event["event_type"] == "delete":
         data = None
         deleted = True
@@ -307,6 +320,112 @@ class Ledger:
             conn.close()
         return IngestResult("ingested", *identity)
 
+    # -- reconciliation ---------------------------------------------------
+
+    def reconcile(self, tenant_id=None, repair=False):
+        """Deterministically replay the immutable log with the same projector
+        as ingest and report projections that drifted from it.
+
+        Returns one item per drifted, missing, or orphaned projection, sorted
+        by (tenant_id, source, entity_id). Each item carries the identity,
+        `stored`, `expected`, and `reason` ("missing", "drift", or "orphan").
+        With repair=True, only the reported projections are fixed, in the same
+        transaction as the comparison; a following dry run returns [].
+        """
+        where = " WHERE tenant_id = ?" if tenant_id is not None else ""
+        params = (tenant_id,) if tenant_id is not None else ()
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE" if repair else "BEGIN")
+            grouped = {}
+            for row in conn.execute(
+                "SELECT tenant_id, source, entity_id, event_id, event_type,"
+                " occurred_at_us, source_version, data FROM events" + where,
+                params,
+            ):
+                grouped.setdefault(row[:3], []).append(
+                    {
+                        "event_id": row[3],
+                        "event_type": row[4],
+                        "occurred_at_us": row[5],
+                        "source_version": row[6],
+                        "data_canonical": row[7],
+                    }
+                )
+            expected = {key: project(events) for key, events in grouped.items()}
+            stored = {}
+            for row in conn.execute(
+                "SELECT tenant_id, source, entity_id, deleted, data,"
+                " occurred_at_us, event_id, source_version FROM projections" + where,
+                params,
+            ):
+                stored[row[:3]] = {
+                    "deleted": bool(row[3]),
+                    "data": row[4],
+                    "occurred_at_us": row[5],
+                    "event_id": row[6],
+                    "source_version": row[7],
+                }
+            report = []
+            for key in sorted(set(expected) | set(stored)):
+                want, have = expected.get(key), stored.get(key)
+                if want == have:
+                    continue
+                reason = "missing" if have is None else ("orphan" if want is None else "drift")
+                report.append(
+                    {
+                        "tenant_id": key[0],
+                        "source": key[1],
+                        "entity_id": key[2],
+                        "stored": self._render_state(have),
+                        "expected": self._render_state(want),
+                        "reason": reason,
+                        "_expected_state": want,
+                    }
+                )
+            if repair:
+                for item in report:
+                    key = (item["tenant_id"], item["source"], item["entity_id"])
+                    state = item["_expected_state"]
+                    if state is None:
+                        conn.execute(
+                            "DELETE FROM projections WHERE tenant_id = ? AND source = ?"
+                            " AND entity_id = ?",
+                            key,
+                        )
+                    else:
+                        conn.execute(
+                            "INSERT OR REPLACE INTO projections (tenant_id, source, entity_id,"
+                            " deleted, data, occurred_at_us, event_id, source_version)"
+                            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                            (
+                                *key,
+                                1 if state["deleted"] else 0,
+                                state["data"],
+                                state["occurred_at_us"],
+                                state["event_id"],
+                                state["source_version"],
+                            ),
+                        )
+            conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+        for item in report:
+            del item["_expected_state"]
+        return report
+
+    @staticmethod
+    def _render_state(state):
+        if state is None:
+            return None
+        rendered = dict(state)
+        rendered["data"] = None if state["data"] is None else json.loads(state["data"])
+        return rendered
+
     # -- internals --------------------------------------------------------
 
     @staticmethod
@@ -399,6 +518,10 @@ class Ledger:
 
     def _connect(self):
         conn = sqlite3.connect(self._db_path, timeout=BUSY_TIMEOUT_SECONDS, isolation_level=None)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+        except sqlite3.Error:
+            pass  # WAL is best-effort; some filesystems don't support it
         return conn
 
     def _now_iso(self):
